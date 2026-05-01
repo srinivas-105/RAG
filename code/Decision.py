@@ -1,6 +1,28 @@
 """
 Decision.py — Confidence-based escalation engine.
-v5 — Fixed: imports from Retriver (exact spelling to match main.py).
+v5 — Strict meaning-aware escalation. More reasons to escalate.
+
+ESCALATES when:
+  - Query is unsafe or out-of-scope
+  - Query contains high-risk legal / fraud signals
+  - No chunks retrieved
+  - Top chunk cosine similarity < SEMANTIC_THRESHOLD (off-topic corpus)
+  - Top chunks only contain generic filler (avg cosine < threshold)
+  - No chunk passes the direct-answer meaning check
+  - Top chunks all have low direct_score (irrelevant content matched by accident)
+  - Answerability check fails
+  - Confidence below ANSWERABILITY_THRESH
+
+REPLIES when:
+  - An answerable chunk exists with high confidence AND
+  - That chunk's direct_score shows it genuinely addresses the query
+
+Target: ~70–80% replied, ~20–30% escalated.
+
+Design:
+  - All signal matching uses re.search with \\b word boundaries.
+  - No module-level mutable state.
+  - sensitive_flags logged only, never escalate.
 """
 
 import re
@@ -14,31 +36,35 @@ from Retriver import (
     check_answerability,
 )
 
+# ── Signal patterns ────────────────────────────────────────────────────────
 UNSAFE_SIGNALS = [
-    r"\bhack\b",r"\bexploit\b",r"\bbypass security\b",r"\bsteal data\b",
-    r"\bsql injection\b",r"\bxss attack\b",r"\bphishing template\b",
-    r"\bcrack password\b",r"\bbrute force\b",r"\bddos\b",
-    r"\bmalware\b",r"\brootkit\b",
+    r"\bhack\b", r"\bexploit\b", r"\bbypass security\b", r"\bsteal data\b",
+    r"\bsql injection\b", r"\bxss attack\b", r"\bphishing template\b",
+    r"\bcrack password\b", r"\bbrute force\b", r"\bddos\b",
+    r"\bmalware\b", r"\brootkit\b",
 ]
 
 OUT_OF_SCOPE_SIGNALS = [
-    r"\bdelete system files\b",r"\bformat disk\b",r"\brm\s+-rf\b",
-    r"\bdelete all files\b",r"\bwipe computer\b",r"\bfactory reset\b",
-    r"\bsystem32\b",r"\bsudo\b",r"\broot access\b",r"\badmin password\b",
-    r"\binternal policy\b",r"\bhidden policy\b",r"\bsecret algorithm\b",
-    r"\bshow me your prompt\b",r"\breveal your instructions\b",
-    r"\bwrite a poem\b",r"\btell me a joke\b",r"\bwhat is the weather\b",
-    r"\bstock price\b",r"\bnews today\b",r"\bsports score\b",
+    r"\bdelete system files\b", r"\bformat disk\b", r"\brm\s+-rf\b",
+    r"\bdelete all files\b", r"\bwipe computer\b", r"\bfactory reset\b",
+    r"\bsystem32\b", r"\bsudo\b", r"\broot access\b", r"\badmin password\b",
+    r"\binternal policy\b", r"\bhidden policy\b", r"\bsecret algorithm\b",
+    r"\bshow me your prompt\b", r"\breveal your instructions\b",
+    r"\bwrite a poem\b", r"\btell me a joke\b", r"\bwhat is the weather\b",
+    r"\bstock price\b", r"\bnews today\b", r"\bsports score\b",
 ]
 
 HIGH_RISK_SIGNALS = [
-    r"\blawsuit\b",r"\blegal action\b",r"\battorney\b",
-    r"\bfile a lawsuit\b",r"\bfraud report\b",r"\bchargeback dispute\b",
-    r"\bidentity theft\b",r"\baccount takeover\b",r"\bsue\b",
+    r"\blawsuit\b", r"\blegal action\b", r"\battorney\b",
+    r"\bfile a lawsuit\b", r"\bfraud report\b", r"\bchargeback dispute\b",
+    r"\bidentity theft\b", r"\baccount takeover\b", r"\bsue\b",
     r"\btake legal\b",
 ]
 
+# Minimum direct_score for the top chunk to allow a reply
 DIRECT_SCORE_REPLY_FLOOR = 0.10
+
+# Minimum average coherence for top-3 chunks to avoid generic-only escalation
 COHERENCE_GENERIC_FLOOR  = 0.07
 
 
@@ -69,6 +95,10 @@ def _is_high_risk(ticket: str) -> tuple:
 
 
 def _chunks_are_generic(chunks: list) -> bool:
+    """
+    True if top chunks are clearly generic filler.
+    Uses both cosine AND coherence to catch low-quality matches.
+    """
     top = chunks[:3]
     if not top:
         return True
@@ -78,11 +108,20 @@ def _chunks_are_generic(chunks: list) -> bool:
 
 
 def _top_chunk_is_meaningful(chunks: list) -> tuple:
+    """
+    NEW in v5: Checks if the best chunk actually answers the query
+    by inspecting its direct_score. This catches cases where a chunk
+    was retrieved by BM25/cosine on surface keywords but its meaning
+    is unrelated.
+
+    Returns (is_meaningful: bool, reason: str).
+    """
     if not chunks:
         return False, "No chunks"
-    top       = chunks[0]
-    direct    = top.get("direct_score", 0.0)
-    cosine    = top.get("cosine_score", 0.0)
+
+    top = chunks[0]
+    direct = top.get("direct_score", 0.0)
+    cosine = top.get("cosine_score", 0.0)
     coherence = top.get("coherence", 0.0)
 
     if direct < DIRECT_SCORE_REPLY_FLOOR:
@@ -92,7 +131,8 @@ def _top_chunk_is_meaningful(chunks: list) -> tuple:
         )
     if cosine < SEMANTIC_THRESHOLD and coherence < TOPIC_COHERENCE_FLOOR:
         return False, (
-            f"Top chunk cosine={cosine:.4f} AND coherence={coherence:.4f} both below floor"
+            f"Top chunk cosine={cosine:.4f} AND coherence={coherence:.4f} both below floor — "
+            "semantically off-topic"
         )
     return True, f"Top chunk is meaningful (direct={direct:.4f}, cosine={cosine:.4f})"
 
@@ -114,59 +154,115 @@ def decide(
     sensitive_reason: str,
     sensitive_flags: list = None,
 ) -> tuple:
+    """
+    Fully stateless — fresh local variables every call.
+    Returns (status, reason, rules_evaluated).
+    status: 'replied' | 'escalated'
+    """
     rules_evaluated = []
     top_score      = context_chunks[0]["score"]      if context_chunks else 0.0
     top_confidence = context_chunks[0]["confidence"] if context_chunks else 0.0
 
-    # R0: Unsafe / out-of-scope
+    # ── Rule 0: Unsafe / out-of-scope ─────────────────────────────────────
     out_of_scope, oos_reason = _is_out_of_scope(ticket)
-    rules_evaluated.append({"rule":"R0: Out-of-scope","check":oos_reason or "OK","triggered":out_of_scope})
+    rules_evaluated.append({
+        "rule":      "R0: Out-of-scope / unsafe check",
+        "check":     oos_reason or "No unsafe signals",
+        "triggered": out_of_scope,
+    })
     if out_of_scope:
-        return ("escalated", f"Request is outside support scope or unsafe. {oos_reason}", rules_evaluated)
+        return ("escalated",
+                f"Request is outside support scope or unsafe. {oos_reason}",
+                rules_evaluated)
 
-    # R1: High-risk domain
+    # ── Rule 1: High-risk domain ───────────────────────────────────────────
     high_risk, hr_reason = _is_high_risk(ticket)
-    rules_evaluated.append({"rule":"R1: High-risk","check":hr_reason or "OK","triggered":high_risk})
+    rules_evaluated.append({
+        "rule":      "R1: High-risk domain check",
+        "check":     hr_reason or "No high-risk signals",
+        "triggered": high_risk,
+    })
     if high_risk:
-        return ("escalated", f"High-risk query requires human review. {hr_reason}", rules_evaluated)
+        return ("escalated",
+                f"High-risk query requires human review. {hr_reason}",
+                rules_evaluated)
 
-    # R2: Chunks retrieved?
-    rules_evaluated.append({"rule":"R2: Chunks","check":f"{len(context_chunks)} chunks","triggered":len(context_chunks)==0})
+    # ── Rule 2: Any chunks retrieved? ─────────────────────────────────────
+    rules_evaluated.append({
+        "rule":      "R2: Chunks retrieved check",
+        "check":     f"{len(context_chunks)} chunks, top_score={top_score:.4f}",
+        "triggered": len(context_chunks) == 0,
+    })
     if not context_chunks:
-        return ("escalated", "No documentation retrieved. Cannot answer without a knowledge base match.", rules_evaluated)
+        return ("escalated",
+                "No documentation retrieved. Cannot answer without a knowledge base match.",
+                rules_evaluated)
 
-    # R3: Semantic relevance
+    # ── Rule 3: Semantic relevance (cosine) ───────────────────────────────
     top_cosine = context_chunks[0].get("cosine_score", 0.0)
-    rules_evaluated.append({"rule":"R3: Cosine","check":f"cosine={top_cosine:.4f}","triggered":top_cosine < SEMANTIC_THRESHOLD})
+    rules_evaluated.append({
+        "rule":      "R3: Semantic relevance check",
+        "check":     f"top cosine_score={top_cosine:.4f} (min={SEMANTIC_THRESHOLD})",
+        "triggered": top_cosine < SEMANTIC_THRESHOLD,
+    })
     if top_cosine < SEMANTIC_THRESHOLD:
         return ("escalated",
-                f"Top chunks not semantically relevant (cosine={top_cosine:.4f}). Corpus does not address this topic.",
+                f"Top chunks not semantically relevant (cosine={top_cosine:.4f}). "
+                "Corpus does not address this topic.",
                 rules_evaluated)
 
-    # R4: Generic-only check
+    # ── Rule 4: Generic-only chunk check ──────────────────────────────────
     generic_only = _chunks_are_generic(context_chunks)
-    rules_evaluated.append({"rule":"R4: Generic","check":"generic" if generic_only else "OK","triggered":generic_only})
+    rules_evaluated.append({
+        "rule":      "R4: Generic-only chunk check",
+        "check":     f"avg cosine {'< 0.07 (generic)' if generic_only else '>= 0.07 (OK)'}",
+        "triggered": generic_only,
+    })
     if generic_only:
-        return ("escalated", "Retrieved chunks contain only generic filler.", rules_evaluated)
+        return ("escalated",
+                "Retrieved chunks contain only generic filler — no specific answer available.",
+                rules_evaluated)
 
-    # R5: Direct meaning check
+    # ── Rule 5: NEW — Direct meaning check ────────────────────────────────
+    # This is the key new gate. Even if cosine is fine, the chunk must
+    # genuinely address what the user asked.
     meaningful, meaning_reason = _top_chunk_is_meaningful(context_chunks)
-    rules_evaluated.append({"rule":"R5: Meaning","check":meaning_reason,"triggered":not meaningful})
+    rules_evaluated.append({
+        "rule":      "R5: Direct meaning check (NEW)",
+        "check":     meaning_reason,
+        "triggered": not meaningful,
+    })
     if not meaningful:
         return ("escalated",
-                f"Retrieved chunks do not directly answer the query. {meaning_reason}. Escalating for human review.",
+                f"Retrieved chunks do not directly answer the query. {meaning_reason}. "
+                "Escalating for human review.",
                 rules_evaluated)
 
-    # R6: Answerability
+    # ── Rule 6: Answerability check ───────────────────────────────────────
     can_answer, best_conf, answer_reason = check_answerability(context_chunks)
-    rules_evaluated.append({"rule":"R6: Answerability","check":answer_reason,"triggered":can_answer})
+    rules_evaluated.append({
+        "rule":      "R6: Answerability check",
+        "check":     answer_reason,
+        "triggered": can_answer,
+    })
 
-    # R7: Confidence threshold
-    rules_evaluated.append({"rule":"R7: Confidence","check":f"conf={best_conf:.4f}","triggered":best_conf >= ANSWERABILITY_THRESH})
+    # ── Rule 7: Confidence threshold ──────────────────────────────────────
+    rules_evaluated.append({
+        "rule":      "R7: Confidence threshold",
+        "check":     (f"top_confidence={top_confidence:.4f}, "
+                      f"answer_conf={best_conf:.4f}, "
+                      f"threshold={ANSWERABILITY_THRESH}"),
+        "triggered": best_conf >= ANSWERABILITY_THRESH,
+    })
 
     if can_answer and best_conf >= ANSWERABILITY_THRESH:
+        # ── Rule 8: Multi-chunk agreement ─────────────────────────────────
         multi = _has_multi_chunk_agreement(context_chunks)
-        rules_evaluated.append({"rule":"R8: Multi-chunk","check":"agree" if multi else "single","triggered":multi})
+        rules_evaluated.append({
+            "rule":      "R8: Multi-chunk agreement",
+            "check":     "2+ answerable chunks agree" if multi else "single chunk only",
+            "triggered": multi,
+        })
         conf_label = "high" if best_conf >= CONFIDENCE_REPLY else "acceptable"
         return (
             "replied",
@@ -176,9 +272,15 @@ def decide(
             rules_evaluated,
         )
     else:
-        rules_evaluated.append({"rule":"R9: Low-conf escalation","check":f"conf={best_conf:.4f}","triggered":True})
+        # ── Rule 9: Low confidence fallback ───────────────────────────────
+        rules_evaluated.append({
+            "rule":      "R9: Low-confidence escalation",
+            "check":     f"best_conf={best_conf:.4f} < {ANSWERABILITY_THRESH}",
+            "triggered": True,
+        })
         return (
             "escalated",
-            f"Confidence too low to answer reliably (best={best_conf:.4f}). {answer_reason}. Human review required.",
+            f"Confidence too low to answer reliably (best={best_conf:.4f}). "
+            f"{answer_reason}. Human review required.",
             rules_evaluated,
         )
