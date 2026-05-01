@@ -178,6 +178,147 @@ GENERIC_ONLY_SIGNALS = [
     "our team", "get back to you", "reach out",
 ]
 
+# ── Task Extraction (NEW) ───────────────────────────────────────────────────────
+# Maps query task verbs → canonical action + related verbs
+TASK_ACTIONS = {
+    "remove":     ["remove", "delete", "unsubscribe", "cancel", "revoke", "deactivate", "terminate", "drop"],
+    "add":       ["add", "create", "invite", "register", "join", "signup", "sign up", "enroll"],
+    "refund":    ["refund", "reimburse", "money back", "chargeback", "reverse"],
+    "fix":       ["fix", "resolve", "troubleshoot", "repair", "debug", "error"],
+    "view":      ["view", "see", "check", "access", "open", "show", "display"],
+    "dispute":   ["dispute", "contest", "challenge", "argue", "objection"],
+    "reset":     ["reset", "forgot", "recover", "unlock", "password"],
+    "apply":     ["apply", "setup", "enable", "activate", "turn on"],
+    "upgrade":  ["upgrade", "upgrade to", "upgrade plan", "subscribe"],
+    "downgrade": ["downgrade", "cancel plan", "unsubscribe"],
+    "transfer":  ["transfer", "move", "migrate", "switch"],
+}
+
+# Maps task objects → related nouns
+TASK_OBJECTS = {
+    "employee":   ["employee", "user", "team member", "staff", "worker", "contractor"],
+    "account":   ["account", "profile", "login", "credentials"],
+    "payment":   ["payment", "bill", "invoice", "charge", "fee", "transaction"],
+    "refund":    ["refund", "reimbursement", "money back"],
+    "card":      ["card", "credit card", "debit card", "visa"],
+    "password":  ["password", "passcode", "pin", "security code"],
+    "subscription": ["subscription", "plan", "pricing", "billing cycle"],
+    "api_key":   ["api key", "secret key", "token"],
+    "code":      ["code", "submission", "test case", "answer", "solution"],
+    "team":      ["team", "organization", "workspace", "company"],
+    "document":  ["document", "file", "certificate", "report"],
+}
+
+
+def extract_task_from_query(query: str) -> dict:
+    """
+    Extract the task action and object from a user query.
+    Returns dict with 'action' and 'object' keys (or None if not detected).
+    """
+    q = query.lower()
+    result = {"action": None, "object": None}
+    
+    # Find action verb
+    for action, verbs in TASK_ACTIONS.items():
+        for verb in verbs:
+            if re.search(r'\b' + re.escape(verb) + r'\b', q):
+                result["action"] = action
+                break
+        if result["action"]:
+            break
+    
+    # Find object noun
+    for obj, nouns in TASK_OBJECTS.items():
+        for noun in nouns:
+            if re.search(r'\b' + re.escape(noun) + r'\b', q):
+                result["object"] = obj
+                break
+        if result["object"]:
+            break
+    
+    return result
+
+
+def matches_task(chunk_text: str, task: dict) -> bool:
+    """
+    Check if chunk matches both task action AND object.
+    Returns True only if chunk contains relevant content for the task.
+    """
+    if not task or not task.get("action"):
+        return True
+    
+    c = chunk_text.lower()
+    action = task["action"]
+    obj = task["object"]
+    
+    # Check action match
+    action_verbs = TASK_ACTIONS.get(action, [])
+    has_action = any(v in c for v in action_verbs)
+    
+    if not has_action:
+        return False
+    
+    # If object is specified, check object match too
+    if obj:
+        obj_nouns = TASK_OBJECTS.get(obj, [])
+        has_obj = any(n in c for n in obj_nouns)
+        if not has_obj:
+            return False
+    
+    return True
+
+
+def get_chunk_type(chunk_text: str) -> str:
+    """
+    Detect the type of chunk content.
+    Returns: 'API_METADATA' | 'CONFIG' | 'HEADING_ONLY' | 'EXPLAINABLE'
+    """
+    c = chunk_text.lower()
+    
+    # Check for API/JSON-like metadata patterns
+    api_patterns = [
+        r'"applicationid"', r'"properties"', r'"type":', r'"id":',
+        r'^\s*\{', r'^\s*\[', r'}\s*$', r'\]\s*$',
+    ]
+    api_matches = sum(1 for p in api_patterns if re.search(p, c))
+    if api_matches >= 2:
+        return "API_METADATA"
+    
+    # Check for config/settings patterns
+    config_patterns = [
+        r'"enabled"', r'"settings"', r'"config"', r'"option"',
+        r'"default":', r'"value":', r'"parameter"',
+    ]
+    config_matches = sum(1 for p in config_patterns if re.search(p, c))
+    if config_matches >= 2:
+        return "CONFIG"
+    
+    # Check if mostly headings
+    lines = [l.strip() for l in chunk_text.split("\n") if l.strip()]
+    if len(lines) < 3:
+        return "HEADING_ONLY"
+    
+    all_headings = all(
+        len(l) < 60 and (l.endswith(":") or l.startswith("#"))
+        for l in lines
+    )
+    if all_headings:
+        return "HEADING_ONLY"
+    
+    # Has explanations and guidance - KEEP
+    explainable_patterns = [
+        "you can", "to do this", "follow these", "step",
+        "click on", "go to", "select", "choose", "open",
+    ]
+    has_guidance = any(p in c for p in explainable_patterns)
+    if has_guidance:
+        return "EXPLAINABLE"
+    
+    if len(c) > 100:
+        return "EXPLAINABLE"
+    
+    return "HEADING_ONLY"
+
 
 # ═══════════════════════════════════════════════════════════════════════════
 # Tokenization
@@ -734,9 +875,14 @@ def search(query: str, index: dict, product_filter: str = None, top_k: int = 15)
       4. Strict meaning checks: conflict + coherence + direct_answer
       5. Intent penalty
       6. Final confidence blend + answerability flag
+      7. Task-aware filtering (NEW)
+      8. Document type filtering (NEW)
     """
     query_tokens = tokenize(query)
     intent       = _detect_query_intent(query)
+    
+    # NEW: Task extraction for task-aware filtering
+    task = extract_task_from_query(query)
 
     q_vec        = index["tfidf_vec"].transform([query])
     cosine_scores = cosine_similarity(q_vec, index["chunk_matrix"])[0]
@@ -814,12 +960,23 @@ def search(query: str, index: dict, product_filter: str = None, top_k: int = 15)
         is_target= (product_filter is None or
                     chunk["product"] == (product_filter or "").lower())
 
-        # ── STRICT MEANING GATE ────────────────────────────────────────
+# ── STRICT MEANING GATE ────────────────────────────────────────
         # Discard chunk immediately if it clearly conflicts or has
         # near-zero topical coherence — don't waste confidence budget.
         if conflict:
             continue
         if coherence < TOPIC_COHERENCE_FLOOR and cosine_s < SEMANTIC_THRESHOLD:
+            continue
+        
+        # ── TASK-AWARE FILTERING (NEW) ───────────────────────────────────────
+        # Task must match: action AND (if detected) object
+        if task and task.get("action") and not matches_task(chunk["text"], task):
+            continue
+        
+        # ── DOCUMENT TYPE FILTER (NEW) ────────────────────────────────
+        # Discard API metadata, config, or heading-only chunks
+        chunk_type = get_chunk_type(chunk["text"])
+        if chunk_type in ("API_METADATA", "CONFIG", "HEADING_ONLY"):
             continue
 
         conf = _compute_confidence(

@@ -13,7 +13,7 @@ Rules:
 """
 
 import re
-from Retriver import is_valid_step, ANSWERABILITY_THRESH, CONFIDENCE_REPLY
+from Retriver import is_valid_step, ANSWERABILITY_THRESH, CONFIDENCE_REPLY, extract_task_from_query, matches_task
 
 # Minimum direct_score for a chunk to contribute to explanation
 EXPLANATION_DIRECT_FLOOR = 0.08
@@ -224,14 +224,18 @@ def _extract_explanation(context_chunks: list, max_sentences: int = 4) -> list:
 
 def _build_solution_text(explanation_lines: list, product: str, request_type: str) -> str:
     """
-    Build the solution paragraph. Hard cap 500 chars.
+    Build the solution paragraph. STRICT cap: 2-3 sentences, max 300 chars.
     Only uses lines actually extracted — never fabricates.
+    Short & clean answers per v6 requirements.
     """
     if not explanation_lines:
         return ""
-    combined = " ".join(explanation_lines[:4])
-    if len(combined) > 500:
-        combined = combined[:490].rsplit(' ', 1)[0] + '.'
+    # Limit to 2-3 sentences max
+    lines = explanation_lines[:3]
+    combined = " ".join(lines)
+    # Hard cap 300 chars for short answers
+    if len(combined) > 300:
+        combined = combined[:290].rsplit(' ', 1)[0] + '.'
     return combined
 
 

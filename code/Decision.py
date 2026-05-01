@@ -34,6 +34,9 @@ from Retriver import (
     SEMANTIC_THRESHOLD,
     TOPIC_COHERENCE_FLOOR,
     check_answerability,
+    extract_task_from_query,
+    matches_task,
+    get_chunk_type,
 )
 
 # ── Signal patterns ────────────────────────────────────────────────────────
@@ -223,7 +226,7 @@ def decide(
                 "Retrieved chunks contain only generic filler — no specific answer available.",
                 rules_evaluated)
 
-    # ── Rule 5: NEW — Direct meaning check ────────────────────────────────
+# ── Rule 5: NEW — Direct meaning check ────────────────────────────────
     # This is the key new gate. Even if cosine is fine, the chunk must
     # genuinely address what the user asked.
     meaningful, meaning_reason = _top_chunk_is_meaningful(context_chunks)
@@ -238,17 +241,34 @@ def decide(
                 "Escalating for human review.",
                 rules_evaluated)
 
-    # ── Rule 6: Answerability check ───────────────────────────────────────
+# ── Rule 6: TASK-AWARE FILTERING (NEW) ────────────────────────────────
+    # Verify task extracted from query matches the retrieved chunk
+    task = extract_task_from_query(ticket)
+    if task and task.get("action"):
+        top_chunk = context_chunks[0]["chunk"]
+        task_matches = matches_task(top_chunk["text"], task)
+        rules_evaluated.append({
+            "rule":      "R6: Task match check (NEW)",
+            "check":     f"task={task}, matches={task_matches}",
+            "triggered": not task_matches,
+        })
+        if not task_matches:
+            return ("escalated",
+                    f"Retrieved chunk does not match detected task {task}. "
+                    "Not the correct content for user's request.",
+                    rules_evaluated)
+
+    # ── Rule 7: Answerability check ───────────────────────────────────────
     can_answer, best_conf, answer_reason = check_answerability(context_chunks)
     rules_evaluated.append({
-        "rule":      "R6: Answerability check",
+        "rule":      "R7: Answerability check",
         "check":     answer_reason,
         "triggered": can_answer,
     })
 
-    # ── Rule 7: Confidence threshold ──────────────────────────────────────
+    # ── Rule 8: Confidence threshold ──────────────────────────────────────
     rules_evaluated.append({
-        "rule":      "R7: Confidence threshold",
+        "rule":      "R8: Confidence threshold",
         "check":     (f"top_confidence={top_confidence:.4f}, "
                       f"answer_conf={best_conf:.4f}, "
                       f"threshold={ANSWERABILITY_THRESH}"),
@@ -256,10 +276,10 @@ def decide(
     })
 
     if can_answer and best_conf >= ANSWERABILITY_THRESH:
-        # ── Rule 8: Multi-chunk agreement ─────────────────────────────────
+        # ── Rule 9: Multi-chunk agreement ─────────────────────────────────
         multi = _has_multi_chunk_agreement(context_chunks)
         rules_evaluated.append({
-            "rule":      "R8: Multi-chunk agreement",
+            "rule":      "R9: Multi-chunk agreement",
             "check":     "2+ answerable chunks agree" if multi else "single chunk only",
             "triggered": multi,
         })
@@ -272,9 +292,9 @@ def decide(
             rules_evaluated,
         )
     else:
-        # ── Rule 9: Low confidence fallback ───────────────────────────────
+        # ── Rule 10: Low confidence fallback ───────────────────────────────
         rules_evaluated.append({
-            "rule":      "R9: Low-confidence escalation",
+            "rule":      "R10: Low-confidence escalation",
             "check":     f"best_conf={best_conf:.4f} < {ANSWERABILITY_THRESH}",
             "triggered": True,
         })
