@@ -1,0 +1,10 @@
+# Support Triage Agent — pinned dependencies
+# Python 3.9+
+#
+# Core scientific stack (used by sklearn TfidfVectorizer + cosine_similarity)
+numpy==2.4.4
+scipy==1.17.1
+scikit-learn==1.8.0
+#
+# Standard library only beyond this point — no other runtime deps.
+# (re, os, csv, math, collections, importlib are all stdlib)
