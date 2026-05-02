@@ -1,14 +1,12 @@
 """
-Classifier.py — Keyword-based classification with full scoring transparency.
-v5 — Stateless, deterministic, no module-level mutable state.
+Classifier.py v6
+================
+Stateless, deterministic. No module-level mutable state.
+Every function creates fresh local dicts — zero cross-ticket carry-over.
 
-Design:
-  - classify_product() and classify_request_type() return fresh local dicts
-    every call — no cross-ticket carry-over.
-  - is_sensitive() uses re.search with \\b word boundaries.
-  - Product disambiguation: ties broken by highest-weight domain keyword.
-
-Sensitive flags are LOGGED ONLY — never used to force escalation.
+Changes from v5:
+  - Product fallback: if score == 0, try partial token matching before "unknown"
+  - Sensitive flags: logging only, never used in escalation
 """
 
 import re
@@ -94,31 +92,45 @@ SENSITIVE_FLAGS = {
 
 
 def classify_product(ticket: str) -> tuple:
+    """Returns (product, scores_dict, matched_dict). Never returns 'unknown' if any token matches."""
     ticket_lower = ticket.lower()
     scores  = {}
     matched = {}
+
     for product, keywords in PRODUCT_KEYWORDS.items():
         hits = [kw for kw in keywords if kw in ticket_lower]
         scores[product]  = len(hits)
         matched[product] = hits
 
     best_score = max(scores.values())
-    if best_score == 0:
-        return "unknown", scores, matched
 
-    candidates = [p for p, s in scores.items() if s == best_score]
-    if len(candidates) == 1:
-        return candidates[0], scores, matched
+    if best_score > 0:
+        candidates = [p for p, s in scores.items() if s == best_score]
+        if len(candidates) == 1:
+            return candidates[0], scores, matched
+        # Tie-break: longest average keyword match (more specific wins)
+        def avg_kw_len(p):
+            hits = matched.get(p, [])
+            return sum(len(kw) for kw in hits) / max(len(hits), 1)
+        return max(candidates, key=avg_kw_len), scores, matched
 
-    def avg_kw_len(product):
-        hits = matched.get(product, [])
-        return sum(len(kw) for kw in hits) / max(len(hits), 1)
+    # Fallback: partial token match
+    tokens = set(re.findall(r'\b[a-z]{3,}\b', ticket_lower))
+    FALLBACK = {
+        "hackerrank": {"code", "test", "compile", "submit", "judge", "coding", "candidate"},
+        "claude":     {"claude", "anthropic", "model", "prompt", "chat", "token", "api"},
+        "visa":       {"card", "bank", "payment", "money", "charge", "refund", "atm"},
+    }
+    fb_scores = {p: len(tokens & kws) for p, kws in FALLBACK.items()}
+    best_fb = max(fb_scores, key=fb_scores.get)
+    if fb_scores[best_fb] > 0:
+        return best_fb, scores, matched
 
-    best = max(candidates, key=avg_kw_len)
-    return best, scores, matched
+    return "unknown", scores, matched
 
 
 def classify_request_type(ticket: str) -> tuple:
+    """Returns (request_type, scores_dict, matched_keywords)."""
     ticket_lower = ticket.lower()
     scores  = {}
     matched = {}
@@ -129,18 +141,16 @@ def classify_request_type(ticket: str) -> tuple:
 
     priority   = ["bug", "product_issue", "feature_request", "invalid"]
     best_score = max(scores.values())
-
     if best_score == 0:
         return "product_issue", scores, []
-
     for rt in priority:
         if scores.get(rt, 0) == best_score:
             return rt, scores, matched.get(rt, [])
-
     return "product_issue", scores, []
 
 
 def extract_keywords(ticket: str) -> list:
+    """Return meaningful content words from ticket."""
     ticket_lower = ticket.lower()
     stopwords = {
         "i", "my", "the", "a", "an", "is", "it", "to", "in", "on", "at",
@@ -156,6 +166,10 @@ def extract_keywords(ticket: str) -> list:
 
 
 def is_sensitive(ticket: str) -> tuple:
+    """
+    Sensitive flags for LOGGING ONLY — never used to force escalation.
+    Returns (has_flags, reason, flag_list).
+    """
     flags = []
     for category, keywords in SENSITIVE_FLAGS.items():
         for kw in keywords:
@@ -163,5 +177,5 @@ def is_sensitive(ticket: str) -> tuple:
             if re.search(pattern, ticket, re.IGNORECASE):
                 flags.append(f"{category}:'{kw}'")
     if flags:
-        return True, f"Noted flags (info only): {', '.join(flags)}", flags
+        return True, f"Noted (info only): {', '.join(flags)}", flags
     return False, "", []

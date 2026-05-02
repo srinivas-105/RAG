@@ -1,258 +1,312 @@
 """
-Generator.py — Meaning-based answer generator.
-v5 — Zero hallucination. Strict step validation. No junk output.
+Generator.py v7
+===============
+Sentence-level filtering + answer validation.
 
-Rules:
-  1. ONLY extract steps if they are truly actionable and relevant
-  2. NEVER include: "click here", HTML tags, "learn more", broken fragments
-  3. EVERY step validated through Retriver.is_valid_step()
-  4. Explanation built ONLY from chunks that pass direct_score threshold
-  5. Hard cap on output length prevents raw document dumping
-  6. Steps section omitted entirely if no valid steps exist
-  7. Escalation includes partial info only when cosine >= 0.12 AND direct_score > 0
+Core rules:
+  1. Split every chunk into individual sentences
+  2. Score each sentence against the query — keep only sentences that
+     directly address the same action + object as the ticket
+  3. Discard sentences about unrelated topics even if they are in a
+     "good" chunk (e.g. billing sentence in a workspace chunk → discard)
+  4. Validate final answer covers the query before returning
+     If it does not → return empty so caller can escalate
+  5. Steps: only real procedural lines, validated, no generics
+  6. Output: 2-3 sentences max, no noise, no mixed content
 """
 
 import re
-from Retriver import is_valid_step, ANSWERABILITY_THRESH, CONFIDENCE_REPLY, extract_task_from_query, matches_task
+from Retriver import is_valid_step
 
-# Minimum direct_score for a chunk to contribute to explanation
-EXPLANATION_DIRECT_FLOOR = 0.08
+# ── Tunables ──────────────────────────────────────────────────────────────
+_GEN_TASK_FLOOR        = 0.08   # chunk must have task_score >= this to enter gen
+_SENTENCE_MIN_OVERLAP  = 2      # sentence must share >= N words with query
+_ANSWER_VALID_FLOOR    = 1      # final answer must contain >= N query words
 
-# Action verbs that indicate a procedural instruction
-STEP_VERBS = [
-    "go to", "click", "select", "open", "navigate", "choose",
-    "remove", "enable", "disable", "create", "set up", "setup",
-    "install", "configure", "enter", "type", "fill", "submit",
-    "upload", "download", "check", "verify", "confirm", "ensure",
-    "log in", "login", "sign in", "sign up", "register",
-    "contact", "visit", "follow", "use", "run", "execute",
-    "copy", "paste", "save", "update", "change", "add", "delete",
-    "press", "tap", "toggle", "switch", "scroll", "drag", "find",
-    "search", "access", "view", "review",
+# ── Generic boilerplate — never output these ──────────────────────────────
+_BLOCKLIST = [
+    r"^log in to your .{3,40} account\.?$",
+    r"^navigate to the (relevant|settings|help|account) section",
+    r"^review the (help center|faq|documentation)",
+    r"^if (unresolved|the issue persists|this doesn.t help)",
+    r"^provide your account details",
+    r"^contact support (if|for)",
+    r"^please (contact|reach out|try again later)",
+    r"^for (more|further|additional) (information|help|assistance)",
+    r"^a (human|support) (agent|representative|team) will",
+    r"^we (apologize|hope this helps|will get back)",
+    r"^thank you for (contacting|reaching)",
+    r"^our (team|support) (will|is)",
 ]
 
+# ── Step extraction config ────────────────────────────────────────────────
+_STEP_STARTERS_BLOCK = {
+    "this", "the", "a", "an", "note", "if", "when", "once",
+    "after", "before", "for", "in", "on", "at", "it", "there",
+    "these", "those", "as", "our", "we", "you", "your",
+}
 
-def _clean_line(line: str) -> str:
-    """Remove markdown symbols, HTML, and excess whitespace."""
-    line = line.strip()
-    # Remove HTML tags
-    line = re.sub(r'<[^>]+>', '', line)
-    # Remove markdown
-    line = re.sub(r'^#{1,6}\s+', '', line)
-    line = re.sub(r'^[\-\*\>\|•]+\s*', '', line)
-    line = re.sub(r'^\d+\.\s+', '', line)
-    line = re.sub(r'\*\*(.+?)\*\*', r'\1', line)
-    line = re.sub(r'\*(.+?)\*', r'\1', line)
-    line = re.sub(r'`(.+?)`', r'\1', line)
-    line = re.sub(r'\[(.+?)\]\(.+?\)', r'\1', line)
-    # Remove URLs (they add nothing to steps)
-    line = re.sub(r'https?://\S+', '', line)
-    return line.strip()
+_STRONG_STEP_VERBS = [
+    "click", "select", "go to", "navigate to", "open", "enter", "type",
+    "fill", "submit", "choose", "enable", "disable", "create", "set up",
+    "install", "configure", "verify", "confirm", "log in", "sign in",
+    "remove", "delete", "add", "save", "update", "copy", "press", "toggle",
+    "run", "upload", "download", "check", "contact", "visit", "follow",
+    "use", "find", "search", "access", "grant", "revoke", "assign",
+    "invite", "generate", "activate", "deactivate", "reset",
+]
 
-
-def _is_step_sentence(line: str) -> bool:
-    """True only if line contains a real actionable instruction."""
-    return any(verb in line.lower() for verb in STEP_VERBS)
+_NUMBERED = re.compile(r'^(\d+[\.\)]\s+|step\s*\d+[:\.\s]+)', re.IGNORECASE)
 
 
-def _extract_steps_from_doc(context_chunks: list, max_steps: int = 6) -> list:
+# ═══════════════════════════════════════════════════════════════════════════
+# Text cleaning
+# ═══════════════════════════════════════════════════════════════════════════
+
+def _clean(text: str) -> str:
+    text = text.strip()
+    text = re.sub(r'<[^>]+>', '', text)                          # HTML
+    text = re.sub(r'^#{1,6}\s+', '', text, flags=re.MULTILINE)  # headings
+    text = re.sub(r'^\s*[-*>|•]+\s*', '', text, flags=re.MULTILINE)  # bullets
+    text = re.sub(r'\*\*(.+?)\*\*', r'\1', text)                # bold
+    text = re.sub(r'\*(.+?)\*',     r'\1', text)                # italic
+    text = re.sub(r'`{1,3}[^`]*`{1,3}', '', text)               # code
+    text = re.sub(r'\[(.+?)\]\(.+?\)', r'\1', text)             # links
+    text = re.sub(r'https?://\S+', '', text)                    # URLs
+    text = re.sub(r'\s{2,}', ' ', text)
+    return text.strip()
+
+
+def _is_blocklisted(line: str) -> bool:
+    ll = line.lower().strip()
+    return any(re.search(p, ll) for p in _BLOCKLIST)
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Sentence-level relevance filter  (THE CORE FIX)
+# ═══════════════════════════════════════════════════════════════════════════
+
+def _query_words(ticket: str) -> set:
+    """Extract meaningful content words from the ticket."""
+    STOP = {
+        "the","and","for","with","this","that","from","have","has","had",
+        "are","was","were","been","will","would","could","should","may",
+        "might","not","all","but","its","our","their","your","you","can",
+        "also","just","like","more","when","then","than","there","here",
+        "they","them","what","which","who","how","why","where","any",
+        "some","into","out","about","over","after","before","each",
+        "please","need","want","help","hello","hi",
+    }
+    raw = re.findall(r'\b[a-z]{3,}\b', ticket.lower())
+    return {w for w in raw if w not in STOP}
+
+
+def _sentence_relevance(sentence: str, query_words: set) -> int:
     """
-    Pull ONLY validated, actionable procedural steps from relevant chunks.
-
-    v5 strict rules:
-      - Chunk must have direct_score > EXPLANATION_DIRECT_FLOOR to contribute
-      - Step must pass is_valid_step() from Retriver (removes junk/HTML/noise)
-      - Step must start with an action verb (actionable, not descriptive)
-      - Max 180 chars (no paragraph dumps)
-      - Min 15 chars (no one-word lines)
-      - Deduplicates exactly and by first-8-word prefix
-      - Returns [] if no qualifying steps — steps section omitted
+    Count how many query words appear in this sentence.
+    Used to rank sentences and discard off-topic ones.
     """
-    steps      = []
-    seen_lower = set()
+    sent_words = set(re.findall(r'\b[a-z]{3,}\b', sentence.lower()))
+    return len(query_words & sent_words)
+
+
+def _filter_sentences_by_relevance(
+    chunk_text: str,
+    query_words: set,
+    min_overlap: int = _SENTENCE_MIN_OVERLAP,
+) -> list:
+    """
+    Split chunk into sentences. Return only sentences that share
+    >= min_overlap words with the query.
+    This is the sentence-level filter — removes unrelated sentences
+    even from otherwise good chunks.
+    """
+    # Split on sentence boundaries
+    raw = re.split(r'(?<=[.!?])\s+|\n', chunk_text)
+    kept = []
+    for s in raw:
+        clean = _clean(s).strip()
+        if len(clean) < 25 or len(clean) > 300:
+            continue
+        if _is_blocklisted(clean):
+            continue
+        # Skip pure headings
+        if re.match(r'^[A-Z][A-Z\s]{4,}$', clean):
+            continue
+        if clean.endswith(':') and len(clean) < 60:
+            continue
+        overlap = _sentence_relevance(clean, query_words)
+        if overlap >= min_overlap:
+            kept.append((overlap, clean))
+    # Sort by overlap descending so best sentences come first
+    kept.sort(key=lambda x: -x[0])
+    return [s for _, s in kept]
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Answer validation
+# ═══════════════════════════════════════════════════════════════════════════
+
+def _validate_answer(answer: str, query_words: set) -> bool:
+    """
+    Return True if the answer text actually addresses the query.
+    Checks that >= _ANSWER_VALID_FLOOR query words appear in the answer.
+    """
+    if not answer or len(answer) < 20:
+        return False
+    answer_words = set(re.findall(r'\b[a-z]{3,}\b', answer.lower()))
+    overlap = len(query_words & answer_words)
+    return overlap >= _ANSWER_VALID_FLOOR
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Explanation builder
+# ═══════════════════════════════════════════════════════════════════════════
+
+def _extract_explanation(gen_chunks: list, ticket: str, max_sentences: int = 3) -> str:
+    """
+    Build explanation using ONLY sentences that pass the relevance filter.
+    No mixing of unrelated topics.
+    Hard cap: 320 chars.
+    """
+    query_words = _query_words(ticket)
+    candidates  = []
+    seen        = set()
+
+    for result in gen_chunks[:5]:
+        relevant_sentences = _filter_sentences_by_relevance(
+            result["chunk"]["text"], query_words
+        )
+        for sent in relevant_sentences:
+            key = sent.lower()[:90]
+            if key in seen:
+                continue
+            seen.add(key)
+            candidates.append(sent)
+        if len(candidates) >= max_sentences * 2:
+            break
+
+    if not candidates:
+        return ""
+
+    # Take top sentences, join, hard cap
+    selected = candidates[:max_sentences]
+    combined = " ".join(selected)
+    if len(combined) > 320:
+        combined = combined[:315].rsplit(' ', 1)[0] + '.'
+    return combined
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Step extraction
+# ═══════════════════════════════════════════════════════════════════════════
+
+def _is_real_step(line: str) -> bool:
+    if len(line) < 15 or len(line) > 200:
+        return False
+    if _is_blocklisted(line):
+        return False
+    ll = line.lower().strip()
+    if _NUMBERED.match(ll):
+        content = _NUMBERED.sub('', ll).strip()
+        return len(content) > 10 and not _is_blocklisted(content)
+    first = ll.split()[0].rstrip('.,:"')
+    if first in _STEP_STARTERS_BLOCK:
+        return False
+    return any(ll.startswith(v) for v in _STRONG_STEP_VERBS)
+
+
+def _extract_steps(gen_chunks: list, ticket: str, max_steps: int = 6) -> list:
+    """
+    Extract REAL procedural steps.
+    Steps must also pass sentence relevance check — no off-topic steps.
+    Returns [] if none qualify — never substitutes generics.
+    """
+    query_words = _query_words(ticket)
+    steps       = []
+    seen_lower  = set()
     seen_prefix = set()
 
-    ranked = sorted(
-        context_chunks,
-        key=lambda x: (
-            x.get("answerable", False),
-            x.get("direct_score", 0),
-            x["confidence"]
-        ),
-        reverse=True,
-    )
-
-    for result in ranked[:8]:
-        # Skip chunks that are not directly relevant
-        if result.get("direct_score", 0) < EXPLANATION_DIRECT_FLOOR:
-            continue
-
-        for raw_line in result["chunk"]["text"].split("\n"):
-            line = _clean_line(raw_line)
-
-            # Length gates
-            if len(line) < 15 or len(line) > 180:
+    for result in gen_chunks[:6]:
+        for raw in result["chunk"]["text"].split("\n"):
+            line = _clean(raw).strip()
+            if not line:
                 continue
 
-            line_lower = line.lower()
+            is_numbered = bool(_NUMBERED.match(line))
+            content     = _NUMBERED.sub('', line).strip()
+            candidate   = content if is_numbered and len(content) > 10 else line
 
-            # Exact duplicate
-            if line_lower in seen_lower:
+            if not _is_real_step(candidate):
+                continue
+            if not is_valid_step(candidate):
+                continue
+            if _is_blocklisted(candidate):
                 continue
 
-            # Near-duplicate by first 8 words
-            prefix = " ".join(line_lower.split()[:8])
-            if prefix in seen_prefix:
+            # Sentence relevance check for steps too
+            overlap = _sentence_relevance(candidate, query_words)
+            if overlap < 1:
                 continue
 
-            # Must be actionable
-            if not _is_step_sentence(line):
+            ll     = candidate.lower()
+            key    = ll[:80]
+            prefix = " ".join(ll.split()[:6])
+
+            if key in seen_lower or prefix in seen_prefix:
                 continue
 
-            # Strict junk filter from Retriver
-            if not is_valid_step(line):
-                continue
-
-            # Sentence should start with a verb or numbered instruction
-            # (not with "This", "The", "A" which are explanatory not procedural)
-            first_word = line.split()[0].lower().rstrip(".,:")
-            non_procedural_starters = {
-                "this", "the", "a", "an", "note", "please",
-                "if", "when", "once", "after", "before",
-                "for", "in", "on", "at", "it", "you",
-            }
-            if first_word in non_procedural_starters:
-                # Allow only if the second word is a strong action verb
-                words = line.lower().split()
-                if len(words) < 2 or not any(v in words[1] for v in ["click", "select", "go", "open", "enter"]):
-                    continue
-
-            seen_lower.add(line_lower)
+            seen_lower.add(key)
             seen_prefix.add(prefix)
-            if not line.endswith(('.', '!', '?')):
-                line += '.'
-            steps.append(line)
+
+            if not candidate.endswith(('.', '!', '?')):
+                candidate += '.'
+            steps.append(candidate)
+
             if len(steps) >= max_steps:
                 break
-
         if len(steps) >= max_steps:
             break
 
     return steps
 
 
-def _extract_explanation(context_chunks: list, max_sentences: int = 4) -> list:
-    """
-    Pull 2–4 clear explanatory sentences from top RELEVANT chunks.
+# ═══════════════════════════════════════════════════════════════════════════
+# Chunk selection
+# ═══════════════════════════════════════════════════════════════════════════
 
-    v5 strict rules:
-      - Chunk must have direct_score > EXPLANATION_DIRECT_FLOOR
-      - Sentence max 280 chars
-      - No headings, URLs, bare HTML, or generic filler
-      - Deduplicates
-    """
-    sentences  = []
-    seen_lower = set()
-
-    ranked = sorted(
-        context_chunks,
-        key=lambda x: (
-            x.get("answerable", False),
-            x.get("direct_score", 0),
-            x["confidence"]
-        ),
-        reverse=True,
-    )
-
-    for result in ranked[:6]:
-        # Skip chunks that are not directly relevant to the query
-        if result.get("direct_score", 0) < EXPLANATION_DIRECT_FLOOR:
-            continue
-
-        chunk_text    = result["chunk"]["text"]
-        raw_sentences = re.split(r'(?<=[.!?])\s+|\n', chunk_text)
-
-        for raw in raw_sentences:
-            line = _clean_line(raw)
-
-            if len(line) < 30:
-                continue
-            if len(line) > 280:
-                line = line[:270].rsplit(' ', 1)[0] + '.'
-
-            line_lower = line.lower()
-            if line_lower in seen_lower:
-                continue
-
-            # Skip headings (ALL CAPS short lines)
-            if re.match(r'^[A-Z][A-Z\s]{4,}$', line):
-                continue
-            if line.endswith(':') and len(line) < 70:
-                continue
-
-            # Skip bare URLs
-            if re.match(r'^https?://', line):
-                continue
-
-            # Skip generic filler
-            generic = [
-                "contact support", "please wait", "thank you for",
-                "our team will", "we will get back", "click here",
-                "learn more", "read more", "see also",
-                "for more information", "visit our website",
-            ]
-            if any(g in line_lower for g in generic):
-                continue
-
-            # Skip HTML fragments
-            if re.search(r'<[a-z]', line_lower):
-                continue
-
-            seen_lower.add(line_lower)
-            if not line.endswith(('.', '!', '?')):
-                line += '.'
-            sentences.append(line)
-
-            if len(sentences) >= max_sentences:
-                break
-
-        if len(sentences) >= max_sentences:
-            break
-
-    return sentences[:max_sentences]
+def _select_gen_chunks(context_chunks: list) -> list:
+    valid = [
+        c for c in context_chunks
+        if c.get("answerable", False) and c.get("task_score", 0) >= _GEN_TASK_FLOOR
+    ]
+    if not valid:
+        valid = [c for c in context_chunks if c.get("task_score", 0) >= _GEN_TASK_FLOOR]
+    if not valid:
+        valid = context_chunks[:3]
+    return valid
 
 
-def _build_solution_text(explanation_lines: list, product: str, request_type: str) -> str:
-    """
-    Build the solution paragraph. STRICT cap: 2-3 sentences, max 300 chars.
-    Only uses lines actually extracted — never fabricates.
-    Short & clean answers per v6 requirements.
-    """
-    if not explanation_lines:
-        return ""
-    # Limit to 2-3 sentences max
-    lines = explanation_lines[:3]
-    combined = " ".join(lines)
-    # Hard cap 300 chars for short answers
-    if len(combined) > 300:
-        combined = combined[:290].rsplit(' ', 1)[0] + '.'
-    return combined
+# ═══════════════════════════════════════════════════════════════════════════
+# Intent summary
+# ═══════════════════════════════════════════════════════════════════════════
 
-
-def _summarise_intent(ticket: str, product: str, request_type: str) -> str:
-    """Generate a 1-line human-readable summary of what the user needs."""
-    t = ticket.strip().rstrip('?!.')
-    first_sentence = re.split(r'[.!?]', t)[0].strip()
-    summary = first_sentence[:120] if len(first_sentence) > 10 else t[:120]
-    type_map = {
-        "bug":             "User is reporting a technical problem",
-        "feature_request": "User is requesting a new feature or improvement",
-        "product_issue":   "User needs help with a product issue",
-        "invalid":         "Unclear or invalid request received",
-    }
-    prefix = type_map.get(request_type, "User has a question")
+def _intent_summary(ticket: str, request_type: str) -> str:
+    t       = ticket.strip().rstrip('?!.')
+    first   = re.split(r'[.!?]', t)[0].strip()
+    summary = first[:120] if len(first) > 10 else t[:120]
+    prefix  = {
+        "bug":             "Technical problem reported",
+        "feature_request": "Feature request",
+        "product_issue":   "Account / product issue",
+        "invalid":         "Unclear request",
+    }.get(request_type, "Support query")
     return f"{prefix}: {summary}"
 
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Public API
+# ═══════════════════════════════════════════════════════════════════════════
 
 def generate_response(
     ticket: str,
@@ -264,61 +318,81 @@ def generate_response(
 ) -> tuple:
     """
     Returns (response_dict, sources_used).
-    response_dict keys: understanding, solution, steps, sources
+    response_dict keys: understanding, solution, steps, sources, answer_valid
     """
+    understanding = _intent_summary(ticket, request_type)
+    query_words   = _query_words(ticket)
+
     sources_used = list({
         r["chunk"]["filename"]
         for r in context_chunks
         if r.get("confidence", 0) > 0
     })[:5]
 
-    understanding = _summarise_intent(ticket, product, request_type)
-
+    # ── Escalation ────────────────────────────────────────────────────────
     if status == "escalated":
         solution = (
             f"Your request has been escalated to the {product.title()} support team. "
-            "A human agent will review your case and respond with a personalised resolution."
+            "A specialist will review your case and respond with a resolution."
         )
-        # Only surface partial info if chunk is genuinely relevant
-        partial = _extract_explanation(context_chunks, max_sentences=2)
-        top_cosine  = context_chunks[0].get("cosine_score", 0) if context_chunks else 0
-        top_direct  = context_chunks[0].get("direct_score", 0) if context_chunks else 0
-        if partial and top_cosine >= 0.12 and top_direct > 0.05:
-            solution += (
-                "\n\nWhile you wait, here is some relevant information "
-                "from our documentation:\n" + " ".join(partial)
+        # Add 1 relevant sentence as background if available
+        gen_chunks = _select_gen_chunks(context_chunks)
+        if gen_chunks and context_chunks and context_chunks[0].get("task_score", 0) >= 0.15:
+            partial_sents = _filter_sentences_by_relevance(
+                gen_chunks[0]["chunk"]["text"], query_words, min_overlap=2
             )
-        steps = []
+            if partial_sents:
+                solution += f"\n\nNote: {partial_sents[0]}"
 
+        return {
+            "understanding": understanding,
+            "solution":      solution,
+            "steps":         [],
+            "sources":       sources_used,
+            "answer_valid":  False,
+        }, sources_used
+
+    # ── Reply ─────────────────────────────────────────────────────────────
+    gen_chunks  = _select_gen_chunks(context_chunks)
+    explanation = _extract_explanation(gen_chunks, ticket, max_sentences=3)
+    steps       = _extract_steps(gen_chunks, ticket, max_steps=6)
+
+    # ── Answer validation ─────────────────────────────────────────────────
+    answer_valid = _validate_answer(explanation, query_words)
+
+    if not answer_valid:
+        # Strict fallback: pull any clean sentences from top chunk
+        if gen_chunks:
+            top_text  = _clean(gen_chunks[0]["chunk"]["text"])
+            sentences = re.split(r'(?<=[.!?])\s+', top_text)
+            fallback  = [
+                s for s in sentences
+                if 30 <= len(s) <= 260
+                and not _is_blocklisted(s)
+                and _sentence_relevance(s, query_words) >= 1
+            ][:2]
+            explanation  = " ".join(fallback)
+            answer_valid = _validate_answer(explanation, query_words)
+
+    # Final solution text
+    if explanation and answer_valid:
+        solution = explanation
     else:
-        explanation_lines = _extract_explanation(context_chunks, max_sentences=4)
-        solution = _build_solution_text(explanation_lines, product, request_type)
+        # Answer could not be validated — surface will show escalation message
+        solution = (
+            f"The {product.title()} documentation was checked but a specific answer "
+            "to your query could not be confirmed. "
+            "This ticket has been escalated for human review."
+        )
+        answer_valid = False
 
-        if not solution:
-            top_chunk = context_chunks[0] if context_chunks else None
-            if (top_chunk and
-                    top_chunk.get("confidence", 0) >= 0.20 and
-                    top_chunk.get("direct_score", 0) >= EXPLANATION_DIRECT_FLOOR):
-                raw = re.sub(r'\s+', ' ', _clean_line(top_chunk["chunk"]["text"])).strip()
-                solution = raw[:450]
-            else:
-                solution = (
-                    f"Based on available {product.title()} documentation, we were unable "
-                    "to find a specific answer to your question. "
-                    "Please contact support directly for personalised assistance."
-                )
-
-        # Validate steps — only include if they pass strict checks
-        raw_steps = _extract_steps_from_doc(context_chunks, max_steps=6)
-        steps = [s for s in raw_steps if is_valid_step(s)]
-
-    response_dict = {
+    return {
         "understanding": understanding,
         "solution":      solution,
-        "steps":         steps,
+        "steps":         steps if answer_valid else [],
         "sources":       sources_used,
-    }
-    return response_dict, sources_used
+        "answer_valid":  answer_valid,
+    }, sources_used
 
 
 def generate_justification(
@@ -331,41 +405,32 @@ def generate_justification(
     product_scores: dict = None,
     sensitive_flags: list = None,
 ) -> str:
-    """Structured justification — traceable to corpus and decision logic."""
-    top_conf   = f"{context_chunks[0]['confidence']:.4f}" if context_chunks else "0.0000"
-    top_cosine = f"{context_chunks[0].get('cosine_score', 0):.4f}" if context_chunks else "0.0000"
-    top_bm25   = f"{context_chunks[0].get('bm25_score', 0):.4f}" if context_chunks else "0.0000"
-    top_direct = f"{context_chunks[0].get('direct_score', 0):.4f}" if context_chunks else "0.0000"
-    top_cohere = f"{context_chunks[0].get('coherence', 0):.4f}" if context_chunks else "0.0000"
-    doc_count  = len(context_chunks)
+    top_conf = f"{context_chunks[0]['confidence']:.4f}"              if context_chunks else "0.0000"
+    top_task = f"{context_chunks[0].get('task_score', 0):.4f}"       if context_chunks else "0.0000"
+    top_cos  = f"{context_chunks[0].get('cosine_score', 0):.4f}"     if context_chunks else "0.0000"
+    n        = len(context_chunks)
+    ans_cnt  = sum(1 for c in context_chunks if c.get("answerable", False))
 
     score_str = ""
     if product_scores:
-        top_products = sorted(product_scores.items(), key=lambda x: -x[1])[:2]
-        score_str = "Product scores — " + ", ".join(
-            f"{p.title()}: {s}" for p, s in top_products
-        ) + ". "
+        top2 = sorted(product_scores.items(), key=lambda x: -x[1])[:2]
+        score_str = "Scores: " + ", ".join(f"{p.title()}={s}" for p, s in top2) + ". "
 
     flag_str = ""
     if sensitive_flags:
-        flag_str = f"Noted sensitive flags (info only): {', '.join(sensitive_flags[:3])}. "
+        flag_str = f"Flags (info only): {', '.join(sensitive_flags[:3])}. "
 
     src_files = list({
-        r['chunk']['filename'].split('/')[-1].split('\\')[-1]
+        r["chunk"]["filename"].replace("\\", "/").split("/")[-1]
         for r in context_chunks[:3]
     })
-    src_str = f"Top sources: {', '.join(src_files)}." if src_files else "No sources matched."
-
-    answerable_count = sum(1 for c in context_chunks if c.get("answerable", False))
+    src_str = f"Sources: {', '.join(src_files)}." if src_files else "No sources."
 
     return (
         f"{score_str}"
-        f"Classified as '{product.title()}' (type='{request_type}'). "
+        f"Product='{product.title()}', type='{request_type}'. "
         f"{flag_str}"
         f"Decision='{status}': {decision_reason} "
-        f"{doc_count} chunk(s) retrieved, top_confidence={top_conf}, "
-        f"top_cosine={top_cosine}, top_bm25={top_bm25}, "
-        f"top_direct_score={top_direct}, top_coherence={top_cohere}. "
-        f"Answerable chunks={answerable_count}. "
-        f"{src_str}"
+        f"{n} chunks, top_conf={top_conf}, top_task={top_task}, "
+        f"top_cosine={top_cos}, answerable={ans_cnt}. {src_str}"
     )
